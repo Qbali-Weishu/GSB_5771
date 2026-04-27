@@ -1,0 +1,87 @@
+{
+  "task_name": "敏感资源探测",
+  "task_desc": "用于发现Web站点上可能残存的备份文件、管理后台、源码压缩包等敏感资源",
+  "parameters": [
+    {
+      "keyword": "--targets",
+      "desc": "目标URL地址，需要探测的Web站点地址",
+      "alias": ["-u", "--url"],
+      "default": "",
+      "must": true,
+      "type": "string",
+      "example": "http://127.0.0.1:8000/"
+    },
+    {
+      "keyword": "--wordlist",
+      "desc": "字典文件路径，包含待探测路径的文本文件",
+      "alias": ["-w"],
+      "default": "",
+      "must": true,
+      "type": "string",
+      "example": "wordlist.txt"
+    },
+    {
+      "keyword": "--suffixes",
+      "desc": "追加的后缀列表，用于组合探测（如 .bak .zip ~）",
+      "alias": ["-s"],
+      "default": [],
+      "must": false,
+      "type": "array",
+      "example": [".bak", ".zip", "~"]
+    },
+    {
+      "keyword": "--threads",
+      "desc": "并发线程数，同时发送请求的线程数量",
+      "alias": ["-t"],
+      "default": 10,
+      "must": false,
+      "type": "integer",
+      "example": 20
+    },
+    {
+      "keyword": "--timeout",
+      "desc": "请求超时时间，单位为秒",
+      "alias": ["-o"],
+      "default": 10,
+      "must": false,
+      "type": "integer",
+      "example": 15
+    },
+    {
+      "keyword": "--output",
+      "desc": "结果输出文件路径，用于保存扫描结果",
+      "alias": [],
+      "default": "",
+      "must": false,
+      "type": "string",
+      "example": "result.txt"
+    },
+    {
+      "keyword": "--no-ssl-verify",
+      "desc": "禁用SSL证书验证，用于自签名证书的站点",
+      "alias": [],
+      "default": false,
+      "must": false,
+      "type": "boolean",
+      "example": true
+    }
+  ],
+  "example_usage": [
+    {
+      "desc": "基本用法，使用默认参数",
+      "command": "python sensitive_scanner.py --targets http://127.0.0.1:8000/ --wordlist wordlist.txt"
+    },
+    {
+      "desc": "带后缀探测，追加常用备份后缀",
+      "command": "python sensitive_scanner.py -u http://127.0.0.1:8000/ -w wordlist.txt -s .bak .zip ~ .old"
+    },
+    {
+      "desc": "高性能扫描，20线程并发，超时15秒",
+      "command": "python sensitive_scanner.py -u http://127.0.0.1:8000/ -w wordlist.txt -t 20 -o 15"
+    },
+    {
+      "desc": "保存结果到文件",
+      "command": "python sensitive_scanner.py -u http://127.0.0.1:8000/ -w wordlist.txt --output scan_result.txt"
+    }
+  ]
+}
