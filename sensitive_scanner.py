@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 敏感资源探测工具 - 用于发现Web站点上可能残存的备份文件、管理后台、源码压缩包等敏感资源
-改进版：修复后缀拼接、去重、计时、重定向、基线过滤、URL拼接等问题
+改进版：修复速度计时、误报统计、请求确认
 """
 
 import argparse
@@ -10,8 +10,9 @@ import hashlib
 import os
 import sys
 import time
+import threading
 from collections import OrderedDict
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -20,7 +21,8 @@ from urllib3.util.retry import Retry
 
 class SensitiveResourceScanner:
     def __init__(self, target_url, wordlist_path, suffixes=None, threads=10, timeout=10, 
-                 verify_ssl=True, follow_redirects=True, buried_paths_file=None):
+                 verify_ssl=True, follow_redirects=True, sensitive_paths_file=None,
+                 debug=False):
         self.target_url = target_url.rstrip('/') + '/'
         self.wordlist_path = wordlist_path
         self.suffixes = suffixes or []
@@ -28,12 +30,19 @@ class SensitiveResourceScanner:
         self.timeout = timeout
         self.verify_ssl = verify_ssl
         self.follow_redirects = follow_redirects
-        self.buried_paths_file = buried_paths_file
+        self.sensitive_paths_file = sensitive_paths_file
+        self.debug = debug
         
         self.found_resources = OrderedDict()
+        self.false_positives = []
         self.baseline_response = None
         self.session = self._create_session()
-        self.buried_paths = self._load_buried_paths()
+        self.sensitive_paths = self._load_sensitive_paths()
+        
+        self._first_request_time = None
+        self._request_count = 0
+        self._request_lock = threading.Lock()
+        self._all_requested_paths = set()
         
     def _create_session(self):
         session = requests.Session()
@@ -47,12 +56,12 @@ class SensitiveResourceScanner:
         session.mount('https://', adapter)
         return session
     
-    def _load_buried_paths(self):
-        if not self.buried_paths_file or not os.path.exists(self.buried_paths_file):
+    def _load_sensitive_paths(self):
+        if not self.sensitive_paths_file or not os.path.exists(self.sensitive_paths_file):
             return []
         
         paths = []
-        with open(self.buried_paths_file, 'r', encoding='utf-8') as f:
+        with open(self.sensitive_paths_file, 'r', encoding='utf-8') as f:
             for line in f:
                 line = line.strip()
                 if line and not line.startswith('#'):
@@ -127,7 +136,7 @@ class SensitiveResourceScanner:
         print("[!] 无法获取有效的基线响应")
         return False
     
-    def _is_false_positive(self, response):
+    def _is_false_positive(self, response, path):
         if self.baseline_response is None:
             return False
         
@@ -148,21 +157,41 @@ class SensitiveResourceScanner:
             '无法找到' in response.text
         )
         
+        is_false = False
+        reason = ""
+        
         if md5_match:
-            return True
+            is_false = True
+            reason = "MD5匹配"
+        elif status_match and length_match and keyword_match:
+            is_false = True
+            reason = "状态码+长度+关键词匹配"
+        elif status_match and keyword_match:
+            is_false = True
+            reason = "状态码+关键词匹配"
         
-        if status_match and length_match and keyword_match:
-            return True
+        if is_false and self.debug:
+            print(f"[DEBUG] 误报过滤: {path} - 原因: {reason}")
         
-        if status_match and keyword_match:
-            return True
-        
-        return False
+        return is_false
+    
+    def _record_request(self, path):
+        with self._request_lock:
+            if self._first_request_time is None:
+                self._first_request_time = time.time()
+            
+            self._request_count += 1
+            self._all_requested_paths.add(path)
+            
+            if self.debug:
+                print(f"[DEBUG] 发送请求: {path} (总请求数: {self._request_count})")
     
     def _probe_path(self, path):
         normalized_path = self._normalize_path(path)
         if not normalized_path:
             return None
+        
+        self._record_request(normalized_path)
         
         url = urljoin(self.target_url, normalized_path.lstrip('/'))
         
@@ -182,7 +211,12 @@ class SensitiveResourceScanner:
             if status_code not in interesting_codes:
                 return None
             
-            if self._is_false_positive(response):
+            if self._is_false_positive(response, normalized_path):
+                self.false_positives.append({
+                    'path': normalized_path,
+                    'status_code': status_code,
+                    'content_length': content_length
+                })
                 return None
             
             final_url = response.url if self.follow_redirects else url
@@ -206,7 +240,9 @@ class SensitiveResourceScanner:
             
             return resource_info
                 
-        except requests.exceptions.RequestException:
+        except requests.exceptions.RequestException as e:
+            if self.debug:
+                print(f"[DEBUG] 请求失败: {normalized_path} - {str(e)}")
             return None
     
     def load_wordlist(self):
@@ -224,6 +260,7 @@ class SensitiveResourceScanner:
                         paths.append(normalized)
         
         unique_paths = list(OrderedDict.fromkeys(paths))
+        print(f"[*] 加载了 {len(unique_paths)} 个唯一基础路径")
         return unique_paths
     
     def generate_suffix_combinations(self, paths):
@@ -248,10 +285,12 @@ class SensitiveResourceScanner:
                     extended_paths.append(normalized)
         
         unique_extended = list(OrderedDict.fromkeys(extended_paths))
+        print(f"[*] 追加 {len(self.suffixes)} 个后缀后，新增 {len(unique_extended) - len(paths)} 个路径")
+        print(f"[*] 总探测路径数: {len(unique_extended)}")
         return unique_extended
     
-    def _compare_with_buried(self, found_paths):
-        if not self.buried_paths:
+    def _compare_with_sensitive_paths(self, found_paths):
+        if not self.sensitive_paths:
             return None
         
         normalized_found = set()
@@ -260,23 +299,23 @@ class SensitiveResourceScanner:
             if normalized:
                 normalized_found.add(normalized)
         
-        found_buried = []
-        missing_buried = []
+        found_sensitive = []
+        missing_sensitive = []
         
-        for buried in self.buried_paths:
-            normalized_buried = self._normalize_path(buried)
-            if normalized_buried in normalized_found:
-                found_buried.append(normalized_buried)
+        for sensitive in self.sensitive_paths:
+            normalized_sensitive = self._normalize_path(sensitive)
+            if normalized_sensitive in normalized_found:
+                found_sensitive.append(normalized_sensitive)
             else:
-                missing_buried.append(normalized_buried)
+                missing_sensitive.append(normalized_sensitive)
         
         return {
-            'total_buried': len(self.buried_paths),
-            'found_count': len(found_buried),
-            'missing_count': len(missing_buried),
-            'found_paths': found_buried,
-            'missing_paths': missing_buried,
-            'percentage': (len(found_buried) / len(self.buried_paths) * 100) if self.buried_paths else 0
+            'total_sensitive': len(self.sensitive_paths),
+            'found_count': len(found_sensitive),
+            'missing_count': len(missing_sensitive),
+            'found_paths': found_sensitive,
+            'missing_paths': missing_sensitive,
+            'percentage': (len(found_sensitive) / len(self.sensitive_paths) * 100) if self.sensitive_paths else 0
         }
     
     def scan(self):
@@ -287,27 +326,26 @@ class SensitiveResourceScanner:
         print(f"[*] 超时时间: {self.timeout}秒")
         print(f"[*] 跟随重定向: {'是' if self.follow_redirects else '否'}")
         
-        if self.buried_paths:
-            print(f"[*] 预埋路径数量: {len(self.buried_paths)}")
+        if self.sensitive_paths:
+            print(f"[*] 敏感路径数量: {len(self.sensitive_paths)}")
         
         if not self._get_baseline():
             print("[!] 无法建立与目标的连接")
             return []
         
         paths = self.load_wordlist()
-        print(f"[*] 加载了 {len(paths)} 个唯一路径")
         
         if self.suffixes:
             paths = self.generate_suffix_combinations(paths)
-            print(f"[*] 追加后缀后共 {len(paths)} 个唯一探测路径")
         
         found_dict = OrderedDict()
         total = len(paths)
         completed = 0
         
-        start_time = time.time()
-        last_report_time = start_time
+        last_report_time = time.time()
         last_report_completed = 0
+        
+        print(f"[*] 开始发送请求...")
         
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.threads) as executor:
             future_to_path = {
@@ -329,8 +367,9 @@ class SensitiveResourceScanner:
                             if result['redirect_chain']:
                                 status += f" [重定向{len(result['redirect_chain'])}次]"
                             print(status)
-                except Exception:
-                    pass
+                except Exception as e:
+                    if self.debug:
+                        print(f"[DEBUG] 任务异常: {path} - {str(e)}")
                 
                 current_time = time.time()
                 elapsed_since_last_report = current_time - last_report_time
@@ -338,11 +377,10 @@ class SensitiveResourceScanner:
                 should_report = (
                     completed % 100 == 0 or 
                     completed == total or
-                    elapsed_since_last_report >= 5
+                    elapsed_since_last_report >= 3
                 )
                 
                 if should_report and completed > last_report_completed:
-                    total_elapsed = current_time - start_time
                     requests_since_last_report = completed - last_report_completed
                     
                     if elapsed_since_last_report > 0 and requests_since_last_report > 0:
@@ -350,48 +388,71 @@ class SensitiveResourceScanner:
                     else:
                         current_rate = 0
                     
-                    print(f"[*] 进度: {completed}/{total} ({completed*100/total:.1f}%) - 速度: {current_rate:.1f} 请求/秒 - 已发现: {len(found_dict)}")
+                    status_line = f"[*] 进度: {completed}/{total} ({completed*100/total:.1f}%)"
+                    if current_rate > 0:
+                        status_line += f" - 速度: {current_rate:.1f} 请求/秒"
+                    status_line += f" - 已发现: {len(found_dict)}"
+                    print(status_line)
                     
                     last_report_time = current_time
                     last_report_completed = completed
         
         self.found_resources = found_dict
         
-        total_elapsed = time.time() - start_time
-        avg_rate = completed / total_elapsed if total_elapsed > 0 else 0
+        if self._first_request_time:
+            total_elapsed = time.time() - self._first_request_time
+            avg_rate = self._request_count / total_elapsed if total_elapsed > 0 else 0
+            
+            print(f"\n{'='*60}")
+            print("扫描统计:")
+            print(f"{'='*60}")
+            print(f"总请求数: {self._request_count}")
+            print(f"总耗时(从第一个请求开始): {total_elapsed:.2f} 秒")
+            print(f"平均速度: {avg_rate:.1f} 请求/秒")
+            print(f"发现的疑似敏感资源: {len(found_dict)}")
+            print(f"误报数量(已过滤): {len(self.false_positives)}")
         
-        print(f"\n[*] 扫描完成，总耗时: {total_elapsed:.2f} 秒")
-        print(f"[*] 平均速度: {avg_rate:.1f} 请求/秒")
-        print(f"[*] 共发现 {len(found_dict)} 个唯一疑似敏感资源")
-        
-        if self.buried_paths:
+        if self.sensitive_paths:
             found_paths = list(found_dict.keys())
-            comparison = self._compare_with_buried(found_paths)
+            comparison = self._compare_with_sensitive_paths(found_paths)
             
             if comparison:
                 print(f"\n{'='*60}")
-                print("预埋路径对比结果:")
+                print("敏感路径对比结果:")
                 print(f"{'='*60}")
-                print(f"总预埋路径: {comparison['total_buried']}")
+                print(f"总敏感路径: {comparison['total_sensitive']}")
                 print(f"已发现: {comparison['found_count']}")
                 print(f"遗漏: {comparison['missing_count']}")
                 print(f"发现率: {comparison['percentage']:.2f}%")
                 
                 if comparison['missing_paths']:
-                    print(f"\n[!] 遗漏的路径:")
+                    print(f"\n[!] 遗漏的敏感路径:")
                     for missing in comparison['missing_paths']:
                         print(f"    - {missing}")
                 
                 if comparison['found_paths']:
-                    print(f"\n[+] 发现的预埋路径:")
+                    print(f"\n[+] 发现的敏感路径:")
                     for found in comparison['found_paths']:
                         print(f"    - {found}")
+        
+        if self.debug:
+            print(f"\n{'='*60}")
+            print("请求确认:")
+            print(f"{'='*60}")
+            print(f"计划发送请求数: {total}")
+            print(f"实际发送请求数: {self._request_count}")
+            print(f"实际请求路径数: {len(self._all_requested_paths)}")
+            
+            if total == self._request_count:
+                print("[+] 确认: 所有路径都已发送请求!")
+            else:
+                print(f"[!] 警告: 有 {total - self._request_count} 个请求未发送!")
         
         return list(found_dict.values())
     
     def export_results(self, output_file=None):
-        if not self.found_resources:
-            print("[*] 没有发现敏感资源")
+        if not self.found_resources and not self.false_positives:
+            print("[*] 没有发现敏感资源，也没有误报")
             return
         
         result_list = list(self.found_resources.values())
@@ -416,6 +477,17 @@ class SensitiveResourceScanner:
                             f.write(f"  {i+1}. {redirect['url']} (状态码: {redirect['status_code']})\n")
                     
                     f.write("-" * 40 + "\n\n")
+                
+                if self.false_positives:
+                    f.write("\n\n误报列表(已过滤):\n")
+                    f.write("=" * 80 + "\n\n")
+                    f.write(f"共过滤: {len(self.false_positives)} 个误报\n\n")
+                    
+                    for fp in self.false_positives:
+                        f.write(f"路径: {fp['path']}\n")
+                        f.write(f"状态码: {fp['status_code']}\n")
+                        f.write(f"内容长度: {fp['content_length']}\n")
+                        f.write("-" * 40 + "\n\n")
             
             print(f"[*] 结果已保存到: {output_file}")
         
@@ -443,7 +515,8 @@ def main():
     parser.add_argument('--output', help='结果输出文件路径')
     parser.add_argument('--no-ssl-verify', action='store_true', help='禁用SSL证书验证')
     parser.add_argument('--no-follow-redirects', action='store_true', help='不跟随重定向')
-    parser.add_argument('--buried-paths', help='预埋路径文件路径，用于对比检测漏报')
+    parser.add_argument('--sensitive-paths', help='敏感路径文件路径，用于对比检测漏报')
+    parser.add_argument('--debug', action='store_true', help='开启调试模式，显示详细信息')
     
     args = parser.parse_args()
     
@@ -455,10 +528,20 @@ def main():
         timeout=args.timeout,
         verify_ssl=not args.no_ssl_verify,
         follow_redirects=not args.no_follow_redirects,
-        buried_paths_file=args.buried_paths
+        sensitive_paths_file=args.sensitive_paths,
+        debug=args.debug
     )
     
     found = scanner.scan()
+    
+    if scanner.false_positives:
+        print(f"\n{'='*60}")
+        print("误报详情:")
+        print(f"{'='*60}")
+        print(f"误报数量: {len(scanner.false_positives)}")
+        print(f"\n误报列表:")
+        for fp in scanner.false_positives:
+            print(f"    - {fp['path']} (状态码: {fp['status_code']}, 长度: {fp['content_length']})")
     
     if args.output:
         scanner.export_results(args.output)

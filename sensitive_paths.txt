@@ -1,0 +1,36 @@
+# 真正的敏感路径列表
+# 这些是应该被探测工具发现的敏感资源
+
+# 管理后台
+/admin
+/admin/
+/admin/index.html
+
+# 备份文件目录和文件
+/backup
+/backup/
+/backup/site_backup_2026.zip
+/backup/database.sql
+
+# 配置文件目录和文件
+/config
+/config/
+/config/config.php.bak
+
+# 数据文件目录和文件
+/data
+/data/
+/data/users.csv
+
+# 源码压缩包
+/wwwroot.tar.gz
+
+# 环境配置文件
+/.env
+
+# PHP信息泄露
+/phpinfo.php
+
+# 信息泄露文件
+/robots.txt
+/sitemap.xml
