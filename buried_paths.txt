@@ -1,0 +1,43 @@
+# 预埋敏感资源路径列表
+# 用于测试时对比检测漏报情况
+
+# 管理后台
+/admin
+/admin/
+/admin/index.html
+
+# 备份文件
+/backup
+/backup/
+/backup/site_backup_2026.zip
+/backup/database.sql
+
+# 配置文件
+/config
+/config/
+/config/config.php.bak
+
+# 数据文件
+/data
+/data/
+/data/users.csv
+
+# 源码压缩包
+/wwwroot.tar.gz
+
+# 环境配置
+/.env
+
+# PHP信息页面
+/phpinfo.php
+
+# 信息泄露文件
+/robots.txt
+/sitemap.xml
+
+# 正常页面（用于对比）
+/index.html
+/about.html
+/contact.html
+/products.html
+/news.html
